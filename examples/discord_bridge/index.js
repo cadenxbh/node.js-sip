@@ -192,6 +192,7 @@ function onKey(key) {
 function endCall() {
     if (!call) return;
     call.token++;
+    clearInterval(call.statsTimer);
     leaveChannel();
     rtp.stop();
     call = null;
@@ -251,7 +252,17 @@ async function onIncomingCall(event) {
     const dialog = { ...event.dialog, callId: headers["Call-ID"], contact: headers.Contact?.contact };
 
     if (call?.callId === dialog.callId) {
-        rtp.start(dialog.remote_sdp); // re-INVITE: the caller's media address changed
+        // re-INVITE: the caller changed something mid-call (hold, codec, media address).
+        const sdp = dialog.remote_sdp || "";
+        const direction = sdp.match(/a=(sendrecv|sendonly|recvonly|inactive)/)?.[1] || "sendrecv";
+        console.log(`Call re-negotiated: ${sdp.match(/m=audio[^\r\n]*/)?.[0] || "no SDP"}, direction ${direction}`);
+        if (sdp.includes("m=audio")) {
+            try {
+                rtp.start(sdp);
+            } catch (err) {
+                console.error("Could not apply re-INVITE:", err.message);
+            }
+        }
         return;
     }
     if (call) {
@@ -267,6 +278,16 @@ async function onIncomingCall(event) {
         console.error(err.message);
         return hangup();
     }
+
+    // Every 5 s: what audio is arriving from the phone, and whether it is
+    // reaching Discord. A peak under ~100 means the phone is sending silence.
+    rtp.takeStats();
+    call.statsTimer = setInterval(() => {
+        const { packets, peak } = rtp.takeStats();
+        const types = Object.entries(packets).map(([pt, n]) => `type ${pt}: ${n}`).join(", ") || "none";
+        const player = call?.screen === "bridge" ? `, Discord player ${bridge.player?.state.status ?? "not connected"}` : "";
+        console.log(`Phone audio (5 s): packets ${types}, peak level ${peak}${player}`);
+    }, 5000);
 
     const thisCall = call;
     await discordReady;

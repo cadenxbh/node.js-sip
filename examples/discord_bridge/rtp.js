@@ -22,6 +22,7 @@ export class RtpStream extends EventEmitter {
         this.timer = null;
         this.prompt = null;
         this.source = null;
+        this.stats = { packets: {}, peak: 0 };
         this.socket = dgram.createSocket("udp4");
         this.socket.on("message", (msg, rinfo) => this.#onPacket(msg, rinfo));
         this.socket.on("error", (err) => console.error("RTP socket error:", err.message));
@@ -76,6 +77,14 @@ export class RtpStream extends EventEmitter {
         const prompt = this.prompt;
         this.prompt = null;
         prompt?.resolve(false);
+    }
+
+    // Packets received per payload type, and the loudest sample, since the
+    // last call. For diagnosing one-way audio.
+    takeStats() {
+        const stats = this.stats;
+        this.stats = { packets: {}, peak: 0 };
+        return stats;
     }
 
     // fn() returns an Int16Array of FRAME samples, or null for silence.
@@ -135,10 +144,16 @@ export class RtpStream extends EventEmitter {
         if (msg[0] & 0x20) end -= msg[msg.length - 1];
         const payload = msg.subarray(offset, end);
         const pt = msg[1] & 0x7f;
+        this.stats.packets[pt] = (this.stats.packets[pt] || 0) + 1;
 
-        if (pt === 0) {
+        if (pt === 0 || pt === 8) {
+            const decode = pt === 0 ? G711.ulaw2linear : G711.alaw2linear;
             const pcm = new Int16Array(payload.length);
-            for (let i = 0; i < payload.length; i++) pcm[i] = G711.ulaw2linear(payload[i]);
+            for (let i = 0; i < payload.length; i++) {
+                pcm[i] = decode(payload[i]);
+                const level = Math.abs(pcm[i]);
+                if (level > this.stats.peak) this.stats.peak = level;
+            }
             this.emit("audio", pcm);
         } else if (this.dtmfTypes.has(pt) && payload.length >= 4) {
             // Act on the "end" packet; it is repeated, so de-duplicate by timestamp.

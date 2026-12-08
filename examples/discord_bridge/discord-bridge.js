@@ -7,6 +7,7 @@ import {
     createAudioPlayer,
     createAudioResource,
     VoiceConnectionStatus,
+    AudioPlayerStatus,
     NoSubscriberBehavior,
     EndBehaviorType,
     StreamType,
@@ -123,16 +124,33 @@ export class DiscordBridge {
             throw err;
         }
 
-        // Caller -> Discord: raw 48 kHz stereo PCM, encoded to Opus by the library.
-        this.phoneStream = new Readable({ read() {} });
-        this.lastSample = 0;
-        this.player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
-        this.player.on("error", (err) => console.error("Discord audio player error:", err.message));
-        this.player.play(createAudioResource(this.phoneStream, { inputType: StreamType.Raw }));
-        connection.subscribe(this.player);
+        // Caller -> Discord. By default the player stops for good after 5
+        // frames (100 ms) without audio, which a keypad press or a network
+        // hiccup easily causes; never give up, just send silence until audio
+        // resumes.
+        const player = createAudioPlayer({
+            behaviors: { noSubscriber: NoSubscriberBehavior.Play, maxMissedFrames: Infinity },
+        });
+        this.player = player;
+        player.on("error", (err) => console.error("Discord audio player error:", err.message));
+        player.on(AudioPlayerStatus.Idle, () => {
+            // Still in the channel but playback ended (for example after an
+            // error): start a fresh stream so the caller isn't muted.
+            if (this.player === player) this.#startPhoneStream();
+        });
+        this.#startPhoneStream();
+        connection.subscribe(player);
 
         // Discord -> caller: decode each speaker as they start talking.
         connection.receiver.speaking.on("start", (userId) => this.#listen(userId));
+    }
+
+    // Raw 48 kHz stereo PCM from the phone, encoded to Opus by the library.
+    #startPhoneStream() {
+        this.phoneStream?.push(null);
+        this.phoneStream = new Readable({ read() {} });
+        this.lastSample = 0;
+        this.player.play(createAudioResource(this.phoneStream, { inputType: StreamType.Raw }));
     }
 
     #listen(userId) {
@@ -196,14 +214,16 @@ export class DiscordBridge {
     }
 
     leave() {
-        this.speakers.clear();
-        this.player?.stop(true);
-        this.phoneStream?.push(null);
-        if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
-            this.connection.destroy();
-        }
-        this.connection = null;
+        // Clear references first so the player's idle handler doesn't restart playback.
+        const { player, phoneStream, connection } = this;
         this.player = null;
         this.phoneStream = null;
+        this.connection = null;
+        this.speakers.clear();
+        player?.stop(true);
+        phoneStream?.push(null);
+        if (connection && connection.state.status !== VoiceConnectionStatus.Destroyed) {
+            connection.destroy();
+        }
     }
 }
