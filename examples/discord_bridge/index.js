@@ -5,6 +5,7 @@
 //   *    go back (from a channel: leave it and go back to the list)
 //   #    hang up
 import "dotenv/config";
+import dns from "node:dns";
 import { Client, Events, GatewayIntentBits, ChannelType, PermissionFlagsBits } from "discord.js";
 import VOIP from "../../index.js";
 import SIP from "../../SIP/index.js";
@@ -294,12 +295,29 @@ async function onIncomingCall(event) {
     if (call === thisCall) showGuilds();
 }
 
+// Providers like Callcentric spread one hostname across servers that don't
+// share login or call state. Resolve it once and stick to that server, or the
+// login challenge and our reply can land on different servers and
+// registration never completes.
+const serverIp = await dns.promises
+    .lookup(config.server, { family: 4 })
+    .then((r) => r.address)
+    .catch(() => config.server);
+console.log(`SIP: registering with ${config.server}${serverIp !== config.server ? ` (${serverIp})` : ""}`);
+
+let registered = false;
+setTimeout(() => {
+    if (!registered) {
+        console.warn("SIP: still not registered after 20 s. Check the SIP_* settings in .env and your network, then restart.");
+    }
+}, 20_000);
+
 const sip = new VOIP(
     {
         type: "client",
         username: config.username,
         register_password: config.password,
-        register_ip: config.server,
+        register_ip: serverIp,
         register_port: config.port,
         accept_sdp: answerSdp,
         transport: { type: "udp4", port: 0, ip: config.localIp },
@@ -307,7 +325,9 @@ const sip = new VOIP(
     (event) => {
         if (!event) return;
         if (event.type === "REGISTERED") {
-            console.log(`SIP: registered as ${config.username}. Call that number to start.`);
+            // The library re-registers periodically; only announce the first time.
+            if (!registered) console.log(`SIP: registered as ${config.username}. Call that number to start.`);
+            registered = true;
         } else if (event.type === "REGISTER_FAILED") {
             console.error("SIP registration failed:", event.message?.statusCode, event.message?.statusText);
             process.exit(1);
